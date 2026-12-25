@@ -131,7 +131,7 @@ struct ImmichClient {
 
         var req = URLRequest(url: base.appendingPathComponent("assets"))
         req.httpMethod = "POST"
-        req.timeoutInterval = 300
+        req.timeoutInterval = 60
         req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
@@ -156,6 +156,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ICDeviceBrowserDelegat
     /// Per-camera watchdog: polls catalog progress and retries the session if it stalls.
     var watchdogs: [ObjectIdentifier: Timer] = [:]
     var catalogDone = Set<ObjectIdentifier>()
+    /// Retries a batch that had failures (e.g. internet outage) while the camera stays connected.
+    var retryTimer: Timer?
+    var retryDelay: TimeInterval = 30
     var isWorking = false
     var statusText = "Waiting for camera…" { didSet { rebuildMenu() } }
 
@@ -433,7 +436,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ICDeviceBrowserDelegat
         if device.hasOpenSession { device.requestCloseSession() }
         device.delegate = nil
         cameras.removeAll { $0 === device }
+        let dropped = queue.filter { $0.device === device }
+        for f in dropped { queuedKeys.remove(key(for: f)) }
         queue.removeAll { $0.device === device }
+        if !dropped.isEmpty {
+            log("\(dropped.count) photo(s) not uploaded yet — they will be sent next time the camera is connected")
+            notify("Camera disconnected", "\(dropped.count) photo(s) still to upload — they will be sent next time you plug in the camera.")
+        }
+        retryTimer?.invalidate(); retryTimer = nil
         if !isWorking { setStatus("Waiting for camera…", .waiting) } else { rebuildMenu() }
     }
 
@@ -515,9 +525,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ICDeviceBrowserDelegat
                 do {
                     let local = try await download(file)
                     defer { try? fm.removeItem(at: local) }
-                    let status = try await client.upload(
-                        fileURL: local, filename: name, deviceAssetId: k,
-                        created: file.creationDate ?? Date(), modified: file.modificationDate ?? file.creationDate ?? Date())
+                    // Once the photo is copied off the camera, keep retrying the upload even if the camera is unplugged.
+                    var status = ""
+                    let delays: [UInt64] = [5, 15, 45]
+                    for attempt in 0...delays.count {
+                        do {
+                            status = try await client.upload(
+                                fileURL: local, filename: name, deviceAssetId: k,
+                                created: file.creationDate ?? Date(), modified: file.modificationDate ?? file.creationDate ?? Date())
+                            break
+                        } catch {
+                            guard attempt < delays.count else { throw error }
+                            log("Upload of \(name) failed (\(error.localizedDescription)) — retrying in \(delays[attempt])s")
+                            setStatus("Network problem — retrying \(name) in \(delays[attempt])s…", .uploading(done + 1, done + queue.count + 1))
+                            try? await Task.sleep(nanoseconds: delays[attempt] * 1_000_000_000)
+                        }
+                    }
                     if status == "duplicate" { duplicates += 1 } else { created += 1 }
                     uploaded.insert(k)
                     saveUploaded(uploaded)
@@ -532,8 +555,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ICDeviceBrowserDelegat
             isWorking = false
             let summary = "\(created) uploaded" + (duplicates > 0 ? ", \(duplicates) already in Immich" : "") + (failed > 0 ? ", \(failed) failed" : "")
             log("Batch finished: \(summary)")
-            if failed > 0 { setStatus("Last sync: \(summary)", .error) }
-            else { setStatus("Up to date (\(uploaded.count) uploaded total)", cameras.isEmpty ? .waiting : .done) }
+            if failed > 0 && !cameras.isEmpty {
+                // Try the whole batch again later, backing off up to 10 minutes.
+                let delay = retryDelay
+                retryDelay = min(retryDelay * 2, 600)
+                log("Will retry \(failed) failed photo(s) in \(Int(delay))s")
+                setStatus("Last sync: \(summary) — retrying in \(Int(delay))s", .error)
+                retryTimer?.invalidate()
+                retryTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        log("Retrying failed uploads")
+                        for cam in self.cameras where self.catalogDone.contains(ObjectIdentifier(cam)) { self.enqueueAll(from: cam) }
+                    }
+                }
+            } else if failed > 0 {
+                setStatus("Last sync: \(summary) — reconnect the camera to retry", .error)
+            } else {
+                retryDelay = 30
+                setStatus("Up to date (\(uploaded.count) uploaded total)", cameras.isEmpty ? .waiting : .done)
+            }
             if created + failed > 0 { notify(failed > 0 ? "Immich sync finished with errors" : "Immich sync complete", summary) }
             pump() // pick up anything added meanwhile
         }
