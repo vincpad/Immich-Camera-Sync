@@ -13,6 +13,7 @@ let supportDir = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)
     .appendingPathComponent("ImmichCameraSync", isDirectory: true)
 let configURL = supportDir.appendingPathComponent("config.json")
 let stateURL = supportDir.appendingPathComponent("uploaded.json")
+let rawStateURL = supportDir.appendingPathComponent("raws-copied.json")
 let tmpDir = fm.temporaryDirectory.appendingPathComponent("ImmichCameraSync", isDirectory: true)
 let logURL = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/ImmichCameraSync.log")
 
@@ -37,10 +38,20 @@ struct Config: Codable {
     /// Only cameras whose name contains this text are synced (avoids uploading from an iPhone). Empty = any camera.
     var cameraNameFilter: String
     var extensions: [String]
+    /// RAW files are copied (not uploaded) into this folder, in one subfolder per day. Empty = disabled.
+    var rawFolder: String
+    var rawExtensions: [String]
+
+    static let defaultRawFolder = "~/Pictures/EOS R10 RAWs"
+    var rawFolderURL: URL? {
+        let p = rawFolder.trimmingCharacters(in: .whitespaces)
+        return p.isEmpty ? nil : URL(fileURLWithPath: (p as NSString).expandingTildeInPath, isDirectory: true)
+    }
 
     init(serverURL: String, apiKey: String, cameraNameFilter: String = "EOS", extensions: [String] = ["jpg", "jpeg"]) {
         self.serverURL = serverURL; self.apiKey = apiKey
         self.cameraNameFilter = cameraNameFilter; self.extensions = extensions
+        self.rawFolder = Config.defaultRawFolder; self.rawExtensions = ["cr3", "cr2"]
     }
 
     init(from d: Decoder) throws {
@@ -49,6 +60,8 @@ struct Config: Codable {
         apiKey = try c.decode(String.self, forKey: .apiKey)
         cameraNameFilter = try c.decodeIfPresent(String.self, forKey: .cameraNameFilter) ?? "EOS"
         extensions = try c.decodeIfPresent([String].self, forKey: .extensions) ?? ["jpg", "jpeg"]
+        rawFolder = try c.decodeIfPresent(String.self, forKey: .rawFolder) ?? Config.defaultRawFolder
+        rawExtensions = try c.decodeIfPresent([String].self, forKey: .rawExtensions) ?? ["cr3", "cr2"]
     }
 
     static func load() -> Config? {
@@ -63,14 +76,14 @@ struct Config: Codable {
     }
 }
 
-func loadUploaded() -> Set<String> {
-    guard let data = try? Data(contentsOf: stateURL),
+func loadUploaded(_ url: URL = stateURL) -> Set<String> {
+    guard let data = try? Data(contentsOf: url),
           let arr = try? JSONDecoder().decode([String].self, from: data) else { return [] }
     return Set(arr)
 }
 
-func saveUploaded(_ set: Set<String>) {
-    if let data = try? JSONEncoder().encode(set.sorted()) { try? data.write(to: stateURL, options: .atomic) }
+func saveUploaded(_ set: Set<String>, _ url: URL = stateURL) {
+    if let data = try? JSONEncoder().encode(set.sorted()) { try? data.write(to: url, options: .atomic) }
 }
 
 // MARK: - Immich API
@@ -150,6 +163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ICDeviceBrowserDelegat
     let browser = ICDeviceBrowser()
     var config: Config? = Config.load()
     var uploaded = loadUploaded()
+    var copiedRaws = loadUploaded(rawStateURL)
     var cameras: [ICCameraDevice] = []
     var queue: [ICCameraFile] = []
     var queuedKeys = Set<String>()
@@ -272,6 +286,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ICDeviceBrowserDelegat
         menu.addItem(.separator())
         menu.addItem(withTitle: "Sync Now", action: #selector(syncNow), keyEquivalent: "s").target = self
         menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",").target = self
+        if config?.rawFolderURL != nil {
+            menu.addItem(withTitle: "Open RAW Folder", action: #selector(openRawFolder), keyEquivalent: "r").target = self
+        }
         menu.addItem(withTitle: "Open Log", action: #selector(openLog), keyEquivalent: "l").target = self
         let login = NSMenuItem(title: "Launch at Login", action: #selector(toggleLogin), keyEquivalent: "")
         login.target = self
@@ -280,6 +297,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ICDeviceBrowserDelegat
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
+    }
+
+    @objc func openRawFolder() {
+        guard let url = config?.rawFolderURL else { return }
+        try? fm.createDirectory(at: url, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(url)
     }
 
     @objc func openLog() { NSWorkspace.shared.open(logURL) }
@@ -497,16 +520,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ICDeviceBrowserDelegat
 
     func enqueue(_ files: [ICCameraFile]) {
         let exts = Set((config?.extensions ?? ["jpg", "jpeg"]).map { $0.lowercased() })
-        var added = 0
+        let rawExts = config?.rawFolderURL == nil ? [] : Set((config?.rawExtensions ?? []).map { $0.lowercased() })
+        var jpgs: [ICCameraFile] = [], raws: [ICCameraFile] = []
         for f in files {
-            guard let name = f.name, exts.contains((name as NSString).pathExtension.lowercased()) else { continue }
+            guard let name = f.name else { continue }
+            let ext = (name as NSString).pathExtension.lowercased()
             let k = key(for: f)
-            guard !uploaded.contains(k), !queuedKeys.contains(k) else { continue }
-            queue.append(f); queuedKeys.insert(k); added += 1
+            guard !queuedKeys.contains(k) else { continue }
+            if exts.contains(ext), !uploaded.contains(k) { jpgs.append(f) }
+            else if rawExts.contains(ext), !copiedRaws.contains(k) { raws.append(f) }
+            else { continue }
+            queuedKeys.insert(k)
         }
-        if added > 0 { log("Queued \(added) new JPG(s)") }
+        // JPG uploads go first, RAW copies after.
+        let firstRaw = queue.firstIndex { isRaw($0) } ?? queue.endIndex
+        queue.insert(contentsOf: jpgs, at: firstRaw)
+        queue.append(contentsOf: raws)
+        if !jpgs.isEmpty || !raws.isEmpty { log("Queued \(jpgs.count) new JPG(s), \(raws.count) new RAW(s)") }
         if queue.isEmpty && !isWorking { setStatus("Up to date (\(uploaded.count) uploaded total)", cameras.isEmpty ? .waiting : .done) }
         pump()
+    }
+
+    func isRaw(_ file: ICCameraFile) -> Bool {
+        let ext = ((file.name ?? "") as NSString).pathExtension.lowercased()
+        return (config?.rawExtensions ?? []).map { $0.lowercased() }.contains(ext)
+    }
+
+    /// Copies a RAW file into <rawFolder>/<yyyy-MM-dd>/, without overwriting a different file of the same name.
+    func copyRaw(_ file: ICCameraFile, to root: URL) async throws -> URL {
+        let df = DateFormatter(); df.dateFormat = "yyyy-MM-dd"
+        let dayDir = root.appendingPathComponent(df.string(from: file.creationDate ?? Date()), isDirectory: true)
+        try fm.createDirectory(at: dayDir, withIntermediateDirectories: true)
+        let name = file.name ?? "photo.CR3"
+        let base = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
+        var target = name, n = 1
+        while fm.fileExists(atPath: dayDir.appendingPathComponent(target).path) {
+            let existing = dayDir.appendingPathComponent(target)
+            let size = (try? fm.attributesOfItem(atPath: existing.path)[.size] as? Int64) ?? -1
+            if size == file.fileSize { return existing }   // already copied earlier
+            target = "\(base)_\(n).\(ext)"; n += 1          // camera file counter wrapped around
+        }
+        return try await download(file, to: dayDir, as: target)
     }
 
     func pump() {
@@ -516,11 +570,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ICDeviceBrowserDelegat
         }
         isWorking = true
         Task { @MainActor in
-            var created = 0, duplicates = 0, failed = 0, done = 0
+            var created = 0, duplicates = 0, failed = 0, done = 0, rawsCopied = 0
             while !queue.isEmpty {
                 let file = queue.removeFirst()
                 let k = key(for: file)
                 let name = file.name ?? "photo.jpg"
+                if isRaw(file), let rawRoot = config.rawFolderURL {
+                    setStatus("Copying RAW \(done + 1) of \(done + queue.count + 1)…", .uploading(done + 1, done + queue.count + 1))
+                    do {
+                        let dest = try await copyRaw(file, to: rawRoot)
+                        copiedRaws.insert(k)
+                        saveUploaded(copiedRaws, rawStateURL)
+                        rawsCopied += 1
+                        log("RAW copied: \(name) → \(dest.path)")
+                    } catch {
+                        failed += 1
+                        log("FAILED RAW \(name): \(error.localizedDescription)")
+                    }
+                    queuedKeys.remove(k)
+                    done += 1
+                    continue
+                }
                 setStatus("Uploading \(done + 1) of \(done + queue.count + 1)…", .uploading(done + 1, done + queue.count + 1))
                 do {
                     let local = try await download(file)
@@ -553,7 +623,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ICDeviceBrowserDelegat
                 done += 1
             }
             isWorking = false
-            let summary = "\(created) uploaded" + (duplicates > 0 ? ", \(duplicates) already in Immich" : "") + (failed > 0 ? ", \(failed) failed" : "")
+            let summary = "\(created) uploaded" + (rawsCopied > 0 ? ", \(rawsCopied) RAW copied" : "") + (duplicates > 0 ? ", \(duplicates) already in Immich" : "") + (failed > 0 ? ", \(failed) failed" : "")
             log("Batch finished: \(summary)")
             if failed > 0 && !cameras.isEmpty {
                 // Try the whole batch again later, backing off up to 10 minutes.
@@ -575,18 +645,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ICDeviceBrowserDelegat
                 retryDelay = 30
                 setStatus("Up to date (\(uploaded.count) uploaded total)", cameras.isEmpty ? .waiting : .done)
             }
-            if created + failed > 0 { notify(failed > 0 ? "Immich sync finished with errors" : "Immich sync complete", summary) }
+            if created + rawsCopied + failed > 0 { notify(failed > 0 ? "Immich sync finished with errors" : "Immich sync complete", summary) }
             pump() // pick up anything added meanwhile
         }
     }
 
-    func download(_ file: ICCameraFile) async throws -> URL {
+    func download(_ file: ICCameraFile, to dir: URL = tmpDir, as filename: String? = nil) async throws -> URL {
         try await withCheckedThrowingContinuation { cont in
-            let opts: [ICDownloadOption: Any] = [.downloadsDirectoryURL: tmpDir, .overwrite: true]
+            var opts: [ICDownloadOption: Any] = [.downloadsDirectoryURL: dir, .overwrite: filename == nil]
+            if let filename { opts[.saveAsFilename] = filename }
             file.requestDownload(options: opts) { filename, error in
                 if let error { cont.resume(throwing: error); return }
                 guard let filename else { cont.resume(throwing: ImmichError(message: "Download returned no file")); return }
-                cont.resume(returning: filename.hasPrefix("/") ? URL(fileURLWithPath: filename) : tmpDir.appendingPathComponent(filename))
+                cont.resume(returning: filename.hasPrefix("/") ? URL(fileURLWithPath: filename) : dir.appendingPathComponent(filename))
             }
         }
     }

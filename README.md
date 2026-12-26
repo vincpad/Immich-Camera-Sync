@@ -25,8 +25,10 @@ plugged in are uploaded too.
 - Uploaded files are recorded in `~/Library/Application Support/ImmichCameraSync/uploaded.json`,
   so each photo is sent only once. Immich also rejects duplicates on its side.
 - Log: `~/Library/Logs/ImmichCameraSync.log`, or **Open Log** in the menu.
-- Settings: `~/Library/Application Support/ImmichCameraSync/config.json`. To upload RAW files as well,
-  add `"cr3"` to `extensions`.
+- RAW files (`.CR3`/`.CR2`) are not uploaded. They are copied to `~/Pictures/EOS R10 RAWs/<date>/`
+  (**Open RAW Folder** in the menu), each one only once: a RAW you delete from that folder is not copied again.
+- Settings: `~/Library/Application Support/ImmichCameraSync/config.json`. Use `rawFolder` to change the RAW
+  folder (an empty value turns RAW copying off) and `rawExtensions` to choose which RAW formats are copied.
 
 ## Tips
 
